@@ -61,19 +61,53 @@ def check_dmarc(domain: str, resolver: dns.resolver.Resolver) -> str | None:
     return None
 
 
+def detect_spf_conflict(mx_records: list[str], spf: str | None) -> str | None:
+    """Flag domains using M365 or Google Workspace whose SPF record doesn't authorize them."""
+    if not mx_records or not spf:
+        return None
+
+    mx_lower = " ".join(mx_records).lower()
+    spf_lower = spf.lower()
+
+    # Avoid false positives on domains using SPF redirects or auto-flattening services
+    if "redirect=" in spf_lower or "spf.auto." in spf_lower:
+        return None
+
+    is_m365 = "mail.protection.outlook.com" in mx_lower
+    is_google = "google.com" in mx_lower or "googlemail.com" in mx_lower
+    strict_fail = "-all" in spf_lower
+
+    if is_m365 and not any(x in spf_lower for x in ("spf.protection.outlook.com", "include:secureserver.net")):
+        severity = "CRITICAL" if strict_fail else "HIGH"
+        return f"{severity} - SPF Conflict (M365 MX not in SPF)"
+
+    if is_google and "_spf.google.com" not in spf_lower:
+        severity = "CRITICAL" if strict_fail else "HIGH"
+        return f"{severity} - SPF Conflict (Google MX not in SPF)"
+
+    return None
+
+
 def grade_email_auth(mx_records: list[str], spf: str | None, dmarc: str | None) -> str:
     if not mx_records:
         return "SKIP - No MX Record"
+
     if not spf and not dmarc:
         return "CRITICAL - No SPF & No DMARC"
+
+    conflict = detect_spf_conflict(mx_records, spf)
+    if conflict:
+        return conflict
+
+    if not spf:
+        return "HIGH - Missing SPF"
+
     if not dmarc:
         return "HIGH - Missing DMARC"
-    if not spf and "p=none" in dmarc.lower():
-        return "HIGH - No SPF + DMARC p=none"
+
     if "p=none" in dmarc.lower():
         return "MEDIUM - DMARC p=none"
-    if not spf:
-        return "MEDIUM - Missing SPF"
+
     return "GOOD"
 
 
@@ -103,7 +137,7 @@ def scan_target(raw_domain: str) -> dict:
     grade = grade_email_auth(mx_records, spf, dmarc)
     status, hsts, server = check_http(domain)
 
-    print(f"[+] {domain:<30} | {grade:<30} | HTTP: {status} | HSTS: {hsts}")
+    print(f"[+] {domain:<30} | {grade:<45} | HTTP: {status} | HSTS: {hsts}")
 
     return {
         "domain": domain,
@@ -120,12 +154,13 @@ def scan_target(raw_domain: str) -> dict:
 def main():
     try:
         with open("domains.txt", "r", encoding="utf-8") as f:
-            domains = [line.strip() for line in f if line.strip() and not line.startswith("#")]
+            raw_domains = [clean_domain(line) for line in f if line.strip() and not line.startswith("#")]
+            domains = list(dict.fromkeys(raw_domains))
     except FileNotFoundError:
         print("Create a domains.txt file (one domain per line) first.")
         return
 
-    print(f"Scanning {len(domains)} domains with 10 workers...\n")
+    print(f"Scanning {len(domains)} unique domains with 10 workers...\n")
 
     with ThreadPoolExecutor(max_workers=10) as executor:
         results = list(executor.map(scan_target, domains))
